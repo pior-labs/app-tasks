@@ -412,6 +412,136 @@ describe('creating a task', () => {
   });
 });
 
+// iOS Safari shrinks only the visual viewport for the on-screen keyboard, so
+// the add sheet follows window.visualViewport. jsdom has none; this installs a
+// fake one the test moves like a keyboard would, and counts its listeners.
+function fakeVisualViewport(height = window.innerHeight, offsetTop = 0) {
+  const listeners = new Set<string>();
+  class FakeViewport extends EventTarget {
+    height = height;
+    offsetTop = offsetTop;
+    width = window.innerWidth;
+    offsetLeft = 0;
+    pageTop = offsetTop;
+    pageLeft = 0;
+    scale = 1;
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject | null) {
+      listeners.add(type);
+      super.addEventListener(type, listener);
+    }
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null) {
+      listeners.delete(type);
+      super.removeEventListener(type, listener);
+    }
+  }
+  const viewport = new FakeViewport();
+  Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport });
+  onTestFinished(() => {
+    delete (window as { visualViewport?: unknown }).visualViewport;
+  });
+  // Moves the visible area as the keyboard or iOS's page scroll does, with the events iOS fires.
+  const move = (next: { height?: number; offsetTop?: number }, event: 'resize' | 'scroll') =>
+    act(() => {
+      viewport.height = next.height ?? viewport.height;
+      viewport.offsetTop = next.offsetTop ?? viewport.offsetTop;
+      viewport.dispatchEvent(new Event(event));
+    });
+  return { viewport, listeners, move };
+}
+// The fixed layer the sheet sits at the bottom of, behind it the scrim.
+const sheetOverlay = () => addSheet().parentElement!;
+const overlayBox = () => {
+  const { top, bottom, height } = sheetOverlay().style;
+  return { top, bottom, height };
+};
+
+describe('the add sheet and the on-screen keyboard', () => {
+  test('sits at the bottom of the visible area above the keyboard and follows it while open', async () => {
+    const { move } = fakeVisualViewport();
+    signedIn([milk]);
+    render(<App />);
+    await openAddSheet();
+    // No keyboard yet: the whole window, as inset-0 is.
+    expect(overlayBox()).toEqual({ top: '0px', bottom: 'auto', height: `${window.innerHeight}px` });
+    expect(addSheet().style.maxHeight).toBe(`calc(${window.innerHeight}px - 1.5rem)`);
+
+    // The keyboard comes up: the overlay ends where the keyboard starts, and
+    // the sheet is never taller than what is left.
+    move({ height: 500 }, 'resize');
+    expect(overlayBox()).toEqual({ top: '0px', bottom: 'auto', height: '500px' });
+    expect(addSheet().style.maxHeight).toBe('calc(500px - 1.5rem)');
+
+    // iOS scrolls the page under the keyboard: the overlay moves with what is visible.
+    move({ offsetTop: 120 }, 'scroll');
+    expect(overlayBox()).toEqual({ top: '120px', bottom: 'auto', height: '500px' });
+
+    // A shorter keyboard (or a suggestion bar going away) grows the visible area.
+    move({ height: 560, offsetTop: 60 }, 'resize');
+    expect(overlayBox()).toEqual({ top: '60px', bottom: 'auto', height: '560px' });
+    expect(addSheet().style.maxHeight).toBe('calc(560px - 1.5rem)');
+
+    // The keyboard goes away: the whole window again.
+    move({ height: window.innerHeight, offsetTop: 0 }, 'resize');
+    expect(overlayBox()).toEqual({ top: '0px', bottom: 'auto', height: `${window.innerHeight}px` });
+    expect(addSheet().style.maxHeight).toBe(`calc(${window.innerHeight}px - 1.5rem)`);
+    // Typing and adding still work as before.
+    await userEvent.type(newTaskField(), 'Call the plumber');
+    expect(newTaskField().value).toBe('Call the plumber');
+  });
+
+  test('opens fitted to a keyboard that is already up', async () => {
+    const { move } = fakeVisualViewport();
+    signedIn([milk]);
+    render(<App />);
+    await openAddSheet();
+    move({ height: 420 }, 'resize');
+    await userEvent.click(within(addSheet()).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // The visible area changed while the sheet was closed; it opens at the new one.
+    move({ height: 450, offsetTop: 30 }, 'resize');
+    await openAddSheet();
+    expect(overlayBox()).toEqual({ top: '30px', bottom: 'auto', height: '450px' });
+    expect(addSheet().style.maxHeight).toBe('calc(450px - 1.5rem)');
+  });
+
+  test('listens to the visual viewport only while the sheet is open', async () => {
+    const { listeners, move } = fakeVisualViewport();
+    signedIn([milk]);
+    render(<App />);
+    await ready();
+    expect([...listeners]).toEqual([]);
+
+    // Closed by Cancel, by Escape and by the backdrop, the listeners go each time.
+    const closers = [
+      () => userEvent.click(within(addSheet()).getByRole('button', { name: 'Cancel' })),
+      () => userEvent.keyboard('{Escape}'),
+      () => userEvent.click(sheetOverlay().querySelector('.tk-scrim')!),
+    ];
+    for (const close of closers) {
+      await openAddSheet();
+      expect([...listeners].sort()).toEqual(['resize', 'scroll']);
+      await close();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect([...listeners]).toEqual([]);
+    }
+    // A keyboard event after the sheet closed changes nothing and does not throw.
+    move({ height: 300 }, 'resize');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  test('keeps filling the window where the browser has no visualViewport', async () => {
+    expect(window.visualViewport).toBeUndefined();
+    signedIn([milk]);
+    render(<App />);
+    await openAddSheet();
+    expect(sheetOverlay().getAttribute('style')).toBeNull();
+    expect(sheetOverlay().className).toContain('inset-0');
+    expect(addSheet().style.maxHeight).toBe('');
+    expect(addSheet().className).toContain('max-h-[calc(100dvh-1.5rem)]');
+  });
+});
+
 describe('completing a task', () => {
   test('marks a task complete and clears it again from the server response', async () => {
     // Completing sends the browser's local date, so the clock is fixed.

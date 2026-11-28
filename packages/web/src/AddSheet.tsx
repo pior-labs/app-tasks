@@ -93,6 +93,41 @@ function usePageMessages(pageId: string) {
   }, [pageId]);
   return messages;
 }
+
+// The part of the window the user can see, while the sheet is open. On an
+// iPhone the on-screen keyboard shrinks only the visual viewport, not the
+// window the sheet is fixed to, so a sheet at the bottom of the window sits
+// under the keyboard. This follows window.visualViewport (the keyboard coming
+// and going, and iOS scrolling the page under it) so the sheet can sit at the
+// bottom of what is visible instead. Null where the browser has no
+// visualViewport: the sheet then fills the window as before.
+type VisibleArea = { top: number; height: number };
+const visibleArea = (): VisibleArea | null => {
+  const viewport = window.visualViewport;
+  return viewport ? { top: viewport.offsetTop, height: viewport.height } : null;
+};
+function useVisibleArea() {
+  const [area, setArea] = useState(visibleArea);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () =>
+      setArea((current) => {
+        const next = visibleArea();
+        return current && next && current.top === next.top && current.height === next.height ? current : next;
+      });
+    // It may have changed between the first render and now.
+    update();
+    viewport.addEventListener('resize', update);
+    viewport.addEventListener('scroll', update);
+    return () => {
+      viewport.removeEventListener('resize', update);
+      viewport.removeEventListener('scroll', update);
+    };
+  }, []);
+  return area;
+}
+
 const chipValue = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 // One detail of the new task as a pill: the button names the detail and its
@@ -185,6 +220,7 @@ export function AddSheet({
 }: Props) {
   const sheet = useRef<HTMLFormElement>(null);
   const pageMessages = usePageMessages(pageId);
+  const visible = useVisibleArea();
   // Focus starts in the title field.
   useEffect(() => {
     titleRef.current?.focus();
@@ -260,7 +296,12 @@ export function AddSheet({
   const chipIcon = 'size-3.5 shrink-0';
 
   return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center sm:px-6 sm:pb-6">
+    <div
+      className="fixed inset-0 z-40 flex items-end justify-center sm:px-6 sm:pb-6"
+      // Fitted to the visible area, so the sheet's bottom is just above the
+      // keyboard; without a keyboard that is the whole window, as inset-0 is.
+      style={visible ? { top: visible.top, bottom: 'auto', height: visible.height } : undefined}
+    >
       <div aria-hidden="true" className="tk-scrim absolute inset-0" onClick={() => onClose()} />
       <form
         ref={sheet}
@@ -274,6 +315,8 @@ export function AddSheet({
         onKeyDown={onKeyDown}
         onSubmit={onSubmit}
         noValidate
+        // Never taller than the visible area; the sheet scrolls inside it.
+        style={visible ? { maxHeight: `calc(${visible.height}px - 1.5rem)` } : undefined}
         className="tk-sheet relative flex max-h-[calc(100dvh-1.5rem)] w-full max-w-xl flex-col overflow-y-auto rounded-t-[30px] bg-[var(--tk-sheet-solid)] px-5 pt-3 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-[var(--tk-menu-shadow)] focus:outline-none sm:rounded-[30px] sm:pt-5"
       >
         <div aria-hidden="true" className="mx-auto mb-4 h-1 w-10 shrink-0 rounded-full bg-ink/15 sm:hidden" />
